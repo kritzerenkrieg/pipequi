@@ -33,6 +33,8 @@ CONF_DIR = os.path.join(GLib.get_user_config_dir(), "pipewire", "pipewire.conf.d
 CONF = os.path.join(CONF_DIR, "pipequi.conf")
 STATE_DIR = os.path.join(GLib.get_user_config_dir(), APP)
 STATE = os.path.join(STATE_DIR, "state.json")
+PROFILES_DIR = os.path.join(STATE_DIR, "profiles")
+NEW_PROFILE = "/new"  # dropdown id of "New profile…"; can't clash, profile names have no "/"
 
 SINK = "effect_input.pipequi"
 STREAM = "effect_output.pipequi"
@@ -108,6 +110,7 @@ def default_state():
         "preamp": 0.0,
         "bypass": False,
         "target": None,
+        "profile": None,  # name of the profile the curve came from, or None
         "bands": [{"type": t, "freq": f, "q": q, "gain": 0.0} for t, f, q in DEFAULT_BANDS],
     }
 
@@ -118,10 +121,79 @@ def load_state():
         with open(STATE) as f:
             saved = json.load(f)
         state.update({k: saved[k] for k in state if k in saved})
-        state["bands"] = [b for b in state["bands"] if b.get("type") in TYPES][:sum(POOL.values())]
-    except (OSError, ValueError, TypeError):
+        state["bands"] = clean_bands(state["bands"])
+        if not isinstance(state["profile"], str):
+            state["profile"] = None
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
     return state
+
+
+def clean_bands(bands):
+    """Bands that fit the filter: known types, numbers in range, no more of a type than it has slots."""
+    out, used = [], {t: 0 for t in TYPES}
+    for b in bands if isinstance(bands, list) else []:
+        try:
+            t = b["type"]
+            if t not in TYPES or used[t] >= POOL[t]:
+                continue
+            band = {"type": t,
+                    "freq": min(max(float(b["freq"]), FMIN), FMAX),
+                    "q": min(max(float(b["q"]), QMIN), QMAX),
+                    "gain": min(max(float(b["gain"]), -GMAX), GMAX)}
+        except (KeyError, TypeError, ValueError):
+            continue
+        used[t] += 1
+        out.append(band)
+    return out
+
+
+# --- profiles: saved curves, one JSON file each; applying one only changes the one filter's values ---
+
+def profile_of(state):
+    """The part of the state a profile holds (a copy, so later edits don't change it)."""
+    return {"preamp": state["preamp"], "bands": [dict(b) for b in state["bands"]]}
+
+
+def profile_path(name):
+    return os.path.join(PROFILES_DIR, name + ".json")
+
+
+def profile_name(text):
+    """The name to save under, or None if it can't be a file name."""
+    name = text.strip()
+    if not name or "/" in name or "\0" in name or name.startswith(".") or len(name) > 100:
+        return None
+    return name
+
+
+def list_profiles():
+    try:
+        files = os.listdir(PROFILES_DIR)
+    except OSError:
+        return []
+    return sorted((f[:-5] for f in files if f.endswith(".json") and not f.startswith(".")), key=str.casefold)
+
+
+def load_profile(name):
+    try:
+        with open(profile_path(name)) as f:
+            data = json.load(f)
+        return {"preamp": min(max(float(data.get("preamp", 0.0)), PRE_MIN), PRE_MAX),
+                "bands": clean_bands(data.get("bands"))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def save_profile(name, state):
+    write_atomic(profile_path(name), json.dumps(profile_of(state), indent=2) + "\n")
+
+
+def delete_profile(name):
+    try:
+        os.remove(profile_path(name))
+    except FileNotFoundError:
+        pass
 
 
 def slot_values(state):
@@ -524,6 +596,11 @@ class Window(Gtk.Window):
         self.set_default_size(820, 470)
         self.set_icon_name("multimedia-volume-control")
         self.state = load_state()
+        self.saved_profile = self.state["profile"] and load_profile(self.state["profile"])
+        if not self.saved_profile:
+            self.state["profile"] = None
+            self.saved_profile = profile_of(default_state())
+        self.shown_dirty = None
         self.selected = None
         self.node_id = None
         self.live_pending = False
@@ -617,8 +694,26 @@ class Window(Gtk.Window):
         refresh.connect("clicked", lambda *_: self.fill_outputs())
         grid2.attach(refresh, 2, 2, 1, 1)
 
+        grid2.attach(Gtk.Label(label="Profile", xalign=0), 0, 3, 1, 1)
+        row = Gtk.Box(spacing=6)
+        self.profile = Gtk.ComboBoxText(hexpand=True, tooltip_text="Saved curves (bands and preamp). "
+                                                                   "\u2022 means there are unsaved changes.")
+        self.profile.connect("changed", self.on_profile)
+        row.pack_start(self.profile, True, True, 0)
+        self.save_profile_btn = Gtk.Button(label="Save", tooltip_text="Save the curve into this profile")
+        self.save_profile_btn.connect("clicked", self.on_save_profile)
+        row.pack_start(self.save_profile_btn, False, False, 0)
+        save_as = Gtk.Button(label="Save as\u2026", tooltip_text="Save the curve as a new profile")
+        save_as.connect("clicked", lambda *_: self.save_as())
+        row.pack_start(save_as, False, False, 0)
+        self.delete_profile_btn = Gtk.Button(label="Delete", tooltip_text="Delete this profile (the curve stays)")
+        self.delete_profile_btn.connect("clicked", self.on_delete_profile)
+        row.pack_start(self.delete_profile_btn, False, False, 0)
+        grid2.attach(row, 1, 3, 2, 1)
+
         self.connect("delete-event", self.on_close)
         self.fill_outputs()
+        self.fill_profiles()
         self.select(None)
         self.update_clip()
         self.check_node()
@@ -724,6 +819,8 @@ class Window(Gtk.Window):
             self.graph.queue_draw()
             self.sync_band_widgets()
             self.update_clip()
+            if self.profile_dirty() != self.shown_dirty:
+                self.fill_profiles()
             if not self.live_pending:
                 self.live_pending = True
                 GLib.timeout_add(30, self.flush_live)
@@ -861,7 +958,7 @@ class Window(Gtk.Window):
         self.changed()
 
     def on_reset(self, *_):
-        keep = {k: self.state.get(k) for k in ("target", "bypass")}
+        keep = {k: self.state.get(k) for k in ("target", "bypass", "profile")}
         self.state = default_state()
         self.state.update(keep)
         self.updating = True
@@ -892,6 +989,157 @@ class Window(Gtk.Window):
         self.state["target"] = target
         move_stream(target)
         self.changed(save_only=True)
+
+    # profiles
+    def profile_dirty(self):
+        """True if the curve differs from the active profile's file (or, with none, from flat)."""
+        return profile_of(self.state) != self.saved_profile
+
+    def fill_profiles(self):
+        self.updating = True
+        self.profile.remove_all()
+        active = self.state["profile"]
+        dirty = self.shown_dirty = self.profile_dirty()
+        for name in list_profiles():
+            self.profile.append(name, f"{name} \u2022" if name == active and dirty else name)
+        self.profile.append(NEW_PROFILE, "New profile\u2026")
+        if active:
+            self.profile.set_active_id(active)
+        self.updating = False
+        self.save_profile_btn.set_sensitive(dirty or not active)
+        self.delete_profile_btn.set_sensitive(bool(active))
+
+    def on_profile(self, combo):
+        if self.updating:
+            return
+        name = combo.get_active_id()
+        if not name or name == self.state["profile"]:
+            return
+        if name == NEW_PROFILE:
+            self.new_profile()
+            return
+        if not self.keep_or_discard():
+            self.fill_profiles()  # cancelled: show the active profile again
+            return
+        data = load_profile(name)
+        if data is None:
+            self.flash(f"Couldn't read the profile \u201c{name}\u201d.")
+            self.fill_profiles()
+            return
+        self.apply_curve(data)
+        self.state["profile"] = name
+        self.saved_profile = data
+        self.fill_profiles()
+
+    def new_profile(self):
+        """A fresh profile with the flat default curve, after asking for its name."""
+        name = self.keep_or_discard() and self.ask_new_name("")
+        if not name:
+            self.fill_profiles()  # cancelled: show the active profile again
+            return
+        self.apply_curve(profile_of(default_state()))
+        self.store_profile(name)
+
+    def apply_curve(self, data):
+        self.state.update(preamp=data["preamp"], bands=[dict(b) for b in data["bands"]])
+        self.updating = True
+        self.preamp.set_value(data["preamp"])
+        self.updating = False
+        self.select(None)
+        self.changed()
+
+    def keep_or_discard(self):
+        """Before the curve is replaced: offer to save unsaved changes. False if the user cancels."""
+        if not self.profile_dirty():
+            return True
+        active = self.state["profile"]
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   text=f"Save changes to \u201c{active}\u201d?" if active
+                                   else "Save the current curve as a profile?")
+        dialog.format_secondary_text("If you don't, they are lost.")
+        dialog.add_buttons("Discard", Gtk.ResponseType.REJECT, "Cancel", Gtk.ResponseType.CANCEL,
+                           "Save", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        answer = dialog.run()
+        dialog.destroy()
+        if answer == Gtk.ResponseType.REJECT:
+            return True
+        if answer != Gtk.ResponseType.ACCEPT:
+            return False
+        return self.store_profile(active) if active else self.save_as()
+
+    def store_profile(self, name):
+        try:
+            save_profile(name, self.state)
+        except OSError as e:
+            self.flash(f"Couldn't save the profile: {e.strerror}")
+            return False
+        self.state["profile"] = name
+        self.saved_profile = profile_of(self.state)
+        self.changed(save_only=True)  # remember the active profile in state.json
+        self.fill_profiles()
+        return True
+
+    def on_save_profile(self, *_):
+        if self.state["profile"]:
+            self.store_profile(self.state["profile"])
+        else:
+            self.save_as()
+
+    def save_as(self):
+        """Ask for a name and save the curve under it. False if cancelled or it failed."""
+        name = self.ask_new_name(self.state["profile"] or "")
+        return self.store_profile(name) if name else False
+
+    def ask_new_name(self, text):
+        """A name to save under, confirmed if it replaces another profile. None if cancelled."""
+        while True:
+            text = self.ask_name(text)
+            if text is None:
+                return False
+            name = profile_name(text)
+            if name is None:
+                self.flash("Pick a name that doesn't start with a dot or contain \u201c/\u201d.")
+                continue
+            if name != self.state["profile"] and name in list_profiles() and not self.ask_yes(
+                    f"Replace the profile \u201c{name}\u201d?", "Its saved curve is overwritten."):
+                continue
+            return name
+
+    def ask_name(self, text):
+        dialog = Gtk.Dialog(title="Save profile", transient_for=self, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        entry = Gtk.Entry(text=text, activates_default=True, placeholder_text="Profile name")
+        box = dialog.get_content_area()
+        box.set_spacing(6)
+        box.set_border_width(10)
+        box.add(Gtk.Label(label="Profile name:", xalign=0))
+        box.add(entry)
+        dialog.show_all()
+        answer = dialog.run()
+        text = entry.get_text()
+        dialog.destroy()
+        return text if answer == Gtk.ResponseType.OK else None
+
+    def ask_yes(self, text, detail):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        dialog.format_secondary_text(detail)
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    def on_delete_profile(self, *_):
+        name = self.state["profile"]
+        if not name or not self.ask_yes(f"Delete the profile \u201c{name}\u201d?",
+                                        "The curve stays as it is now, just not saved under that name."):
+            return
+        delete_profile(name)
+        self.state["profile"] = None
+        self.saved_profile = profile_of(default_state())
+        self.changed(save_only=True)
+        self.fill_profiles()
 
     def flash(self, text):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,

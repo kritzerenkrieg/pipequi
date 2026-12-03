@@ -23,6 +23,7 @@ To undo it, open the menu (top right) and choose **Remove from PipeWire**. Sound
 - **Preamp** lowers the overall level so boosts don't distort; **Auto** sets it to the biggest boost.
 - **Output** picks the device the EQ plays into.
 - **Bypass** turns the EQ off without losing the settings.
+- **Profile** keeps named curves (bands and preamp). **New profile…** (at the bottom of the list) starts a new named profile with a flat curve, **Save as…** stores the current curve under a new name, picking one from the list switches to it instantly (no restart), **Save** updates the selected one and **Delete** removes it. A `•` after the name means the curve has changed since it was saved; switching away asks whether to keep those changes. Output and Bypass aren't part of a profile.
 
 ## How it works
 
@@ -30,7 +31,7 @@ The EQ is a PipeWire filter-chain loaded from `~/.config/pipewire/pipewire.conf.
 
 Adding a band or changing its type would normally mean rebuilding the filter and restarting PipeWire. Instead the filter holds a fixed pool of slots chained together: 12 peaking, 4 low-shelf and 4 high-shelf biquads plus a preamp. Unused slots sit at 0 dB, which passes sound through unchanged, and bands are mapped onto slots of their type on every change. PipeWire computes the filters at the real sample rate; the window draws the curve with the same formulas at 48 kHz.
 
-Settings live in `~/.config/pipequi/state.json`.
+Settings live in `~/.config/pipequi/state.json`, and profiles in `~/.config/pipequi/profiles/`, one JSON file each. There is still only one equalizer in PipeWire: a profile just sets its values.
 
 ## Requirements
 
