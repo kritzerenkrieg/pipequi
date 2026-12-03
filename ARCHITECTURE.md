@@ -9,8 +9,10 @@ flowchart LR
     Window --> State[("state.json")]
     Window --> Profiles[("profiles/*.json")]
     Window --> Conf[("pipequi.conf")]
+    Window --> WP[("WirePlumber script + conf")]
     Conf -- "read at PipeWire start" --> Filter
-    Filter --> Device["Output device"]
+    WP -- "Bluetooth connects: set default" --> Default["Default output"]
+    Filter -- "smart filter in front of" --> Default
 ```
 
 ## A. Purpose and scope
@@ -30,7 +32,7 @@ A parametric equalizer for PipeWire that runs inside PipeWire itself (A1); the w
 | Actor / external system | Direction | Interface |
 |---|---|---|
 | User | both | GTK window |
-| PipeWire / WirePlumber | out | `pw-cli`, `pw-dump`, `pw-metadata`, config file, `systemctl --user restart` (Set up / Remove only) |
+| PipeWire / WirePlumber | out | `pw-cli`, `pw-dump`, `pw-metadata`, config file, WirePlumber Lua script + conf (C2), `systemctl --user restart` (Set up / Update / Remove only) |
 | BlueZ | out | `bluetoothctl connect` after the one restart |
 
 ## C. Components
@@ -41,8 +43,9 @@ All in `pipequi.py`.
 |---|---|---|
 | Filter maths | RBJ biquad response for drawing | – |
 | State and config | `state.json`, rendering `pipequi.conf`, mapping bands onto slots | `state.json`, `pipequi.conf` |
+| WirePlumber files | Lua hook: a `bluez_output.*` sink that appears becomes the default (C2) | `~/.config/wireplumber/wireplumber.conf.d/pipequi.conf`, `~/.local/share/wireplumber/scripts/pipequi-bluetooth.lua` |
 | Profiles | list / load / save / delete profile files | `profiles/*.json` |
-| PipeWire | find the node, push params, restart, default sink | – |
+| PipeWire | find the node, push params, restart, read and set the default sink | – |
 | `Graph` / `Window` | drawing, editing, profile UI | in-memory state |
 
 ## D. Key flows
@@ -57,11 +60,16 @@ All in `pipequi.py`.
 2. Profile file → state: bands and preamp replaced; output and bypass kept (B3).
 3. Same as "Edit a band" from step 2. No restart (B2).
 
+**Output changes (C1–C3)**
+1. Bluetooth headphones connect: the C2 hook in WirePlumber sets them as the default. The EQ is a smart filter, so streams and the EQ's output follow the default.
+2. They disconnect: WirePlumber picks the previous default from its own history.
+3. Window open: every 2 s it reads the default and the list of outputs and updates the dropdown. Picking an output there sets the default (same as the system volume applet).
+
 ## E. Data
 
 | Entity | Fields | Stored in |
 |---|---|---|
-| State | `preamp`, `bypass`, `target`, `profile` (active name or null), `bands` | `~/.config/pipequi/state.json` |
+| State | `preamp`, `bypass`, `profile` (active name or null), `bands` | `~/.config/pipequi/state.json` |
 | Profile | `preamp`, `bands` | `~/.config/pipequi/profiles/<name>.json` |
 | Band | `type` (peaking/lowshelf/highshelf), `freq` 20–20000, `q` 0.1–10, `gain` ±15 | inside the above |
 

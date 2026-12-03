@@ -13,12 +13,14 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_CONFIG_HOME"] = TMP.name  # must be set before pipequi reads it
+os.environ["XDG_DATA_HOME"] = os.path.join(TMP.name, "data")
 
 spec = importlib.util.spec_from_file_location("pipequi", os.path.join(ROOT, "pipequi.py"))
 pq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pq)
 
 assert pq.STATE_DIR.startswith(TMP.name), pq.STATE_DIR
+assert pq.WP_SCRIPT.startswith(TMP.name), pq.WP_SCRIPT
 
 
 def wipe():
@@ -98,6 +100,7 @@ class WindowFlow(unittest.TestCase):
     def setUp(self):
         wipe()
         # keep the window away from the real PipeWire
+        pq.pw_dump = lambda: []
         pq.find_node_id = lambda *a, **k: None
         pq.list_sinks = lambda *a, **k: []
         pq.push_params = lambda *a, **k: True

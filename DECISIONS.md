@@ -16,6 +16,7 @@ A phase starts only when its rows are Decided.
 |---|---|
 | A | Phase A: Baseline (shipped in 0.1) |
 | B | Phase B: Profiles |
+| C | Phase C: Output follows the device |
 
 | Code | Topic | Status | Decision / Question |
 |---|---|---|---|
@@ -33,3 +34,9 @@ A phase starts only when its rows are Decided.
 | B7 | Import/export or shipped presets | Question | Not built. Share profile files, or ship a few presets (e.g. "Bass boost")? |
 | B8 | Profile name rules | Question | Built as: trimmed, not empty, ≤100 chars, no "/", not starting with ".". Name = file name. OK? |
 | B9 | Reset with a profile active | Question | Built as: Reset flattens the curve and keeps the profile selected (shown unsaved), consistent with B4. OK? |
+| C1 | Where the EQ's output goes | Decided | The filter is a WirePlumber smart filter (`filter.smart`) in front of the default output; no device is pinned in the config. The system default is a real device, so the system volume applet picks the output too. Needs WirePlumber ≥ 0.5. |
+| C2 | Switching to Bluetooth | Decided | A WirePlumber Lua script written by Set up (`~/.local/share/wireplumber/scripts/pipequi-bluetooth.lua`, loaded from `~/.config/wireplumber/wireplumber.conf.d/pipequi.conf`) makes any `bluez_output.*` sink that appears the default. On disconnect WirePlumber's own default history falls back. Works with the window closed; no new process. |
+| C3 | Output dropdown | Decided | Shows the device playing now (`default.audio.sink`); checked every 2 s while the window is open. Picking one sets the system default. No Refresh button. |
+| C4 | Set up / Remove / older setups | Decided | Set up also installs the C2 files; Remove deletes them. An older setup (not a smart filter, or C2 files missing) shows an Update bar. If the EQ itself is the default, it moves to a real device (old `target`, else the one in use). `target` is gone from `state.json`. |
+| C5 | Script is `required` in the WirePlumber profile | Question | WirePlumber 0.5.8 never loads an `optional` component that nothing else wants, so the script is `required`. Downside: if the config stays and the script is deleted by hand, WirePlumber won't start (no sound) until the config is removed too. pipequi writes the script first and removes the config first. OK, or find another way? |
+| C6 | Already-connected Bluetooth at login | Question | The C2 hook also runs for devices present when WirePlumber starts, so Bluetooth connected at login becomes the default. OK? |

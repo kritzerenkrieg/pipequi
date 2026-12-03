@@ -11,6 +11,11 @@ Adding a band or changing its type would normally mean rebuilding the filter
 fixed pool of peaking, low-shelf and high-shelf slots chained together; unused
 slots sit at 0 dB, which passes sound through unchanged. Bands are mapped onto
 slots of their type each time something changes.
+
+The filter is a WirePlumber "smart filter": it sits in front of whatever the
+default output is, so changing the output is just changing the default. A small
+WirePlumber script makes a Bluetooth output the default when it connects; when
+it goes away WirePlumber falls back to the previous default by itself.
 """
 import json
 import math
@@ -34,6 +39,9 @@ CONF = os.path.join(CONF_DIR, "pipequi.conf")
 STATE_DIR = os.path.join(GLib.get_user_config_dir(), APP)
 STATE = os.path.join(STATE_DIR, "state.json")
 PROFILES_DIR = os.path.join(STATE_DIR, "profiles")
+WP_DIR = os.path.join(GLib.get_user_config_dir(), "wireplumber")
+WP_CONF = os.path.join(WP_DIR, "wireplumber.conf.d", "pipequi.conf")
+WP_SCRIPT = os.path.join(GLib.get_user_data_dir(), "wireplumber", "scripts", "pipequi-bluetooth.lua")
 NEW_PROFILE = "/new"  # dropdown id of "New profile…"; can't clash, profile names have no "/"
 
 SINK = "effect_input.pipequi"
@@ -109,7 +117,6 @@ def default_state():
     return {
         "preamp": 0.0,
         "bypass": False,
-        "target": None,
         "profile": None,  # name of the profile the curve came from, or None
         "bands": [{"type": t, "freq": f, "q": q, "gain": 0.0} for t, f, q in DEFAULT_BANDS],
     }
@@ -127,6 +134,16 @@ def load_state():
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return state
+
+
+def old_target():
+    """The output device setups before C1 pinned the EQ to, if state.json still has it."""
+    try:
+        with open(STATE) as f:
+            target = json.load(f).get("target")
+        return target if isinstance(target, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def clean_bands(bands):
@@ -234,7 +251,6 @@ def render_conf(state):
         nodes.append(f'          {{ type = builtin name = {name:<6} label = {node_label(name):<12} '
                      f'control = {{ "Freq" = {f:.1f} "Q" = {q:.3f} "Gain" = {g:.2f} }} }}')
     links = [f'          {{ output = "{a}:Out" input = "{b}:In" }}' for a, b in zip(names, names[1:])]
-    target = f'\n        target.object = "{state["target"]}"' if state.get("target") else ""
     return f"""# Written by pipequi; edit with the pipequi window, not by hand.
 context.modules = [
   {{ name = libpipewire-module-filter-chain
@@ -252,12 +268,14 @@ context.modules = [
       audio.channels = 2
       audio.position = [ FL FR ]
       capture.props = {{
-        node.name   = "{SINK}"
-        media.class = Audio/Sink
+        node.name         = "{SINK}"
+        media.class       = Audio/Sink
+        filter.smart      = true
+        filter.smart.name = "{APP}"
       }}
       playback.props = {{
         node.name    = "{STREAM}"
-        node.passive = true{target}
+        node.passive = true
       }}
     }}
   }}
@@ -271,6 +289,77 @@ def write_atomic(path, text):
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+WP_CONF_TEXT = """# Written by pipequi; removed by "Remove from PipeWire".
+wireplumber.components = [
+  {
+    name = pipequi-bluetooth.lua, type = script/lua
+    provides = custom.pipequi-bluetooth
+    requires = [ support.standard-event-source, metadata.default ]
+  }
+]
+wireplumber.profiles = {
+  main = {
+    custom.pipequi-bluetooth = required
+  }
+}
+"""
+
+WP_SCRIPT_TEXT = """-- Written by pipequi; removed by "Remove from PipeWire".
+-- A Bluetooth output that connects becomes the default output, so the equalizer
+-- (a smart filter in front of the default) plays into it. When it disconnects,
+-- WirePlumber goes back to the previous default by itself.
+cutils = require ("common-utils")
+log = Log.open_topic ("s-pipequi")
+
+SimpleEventHook {
+  name = "pipequi/bluetooth-becomes-default",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-added" },
+      Constraint { "media.class", "=", "Audio/Sink", type = "pw-global" },
+      Constraint { "node.name", "#", "bluez_output.*", type = "pw" },
+    },
+  },
+  execute = function (event)
+    local name = event:get_subject ().properties ["node.name"]
+    local metadata = cutils.get_default_metadata_object ()
+    if name == nil or metadata == nil then
+      return
+    end
+    log:info ("making " .. name .. " the default output")
+    metadata:set (0, "default.configured.audio.sink", "Spa:String:JSON",
+        Json.Object { ["name"] = name }:to_string ())
+  end
+}:register ()
+"""
+
+
+def install_wireplumber():
+    # The config marks the script "required" (WirePlumber skips "optional" ones), so WirePlumber won't start
+    # if the config is there without the script: write the script first, and remove the config first.
+    write_atomic(WP_SCRIPT, WP_SCRIPT_TEXT)
+    write_atomic(WP_CONF, WP_CONF_TEXT)
+
+
+def wireplumber_installed():
+    for path, text in ((WP_CONF, WP_CONF_TEXT), (WP_SCRIPT, WP_SCRIPT_TEXT)):
+        try:
+            with open(path) as f:
+                if f.read() != text:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def remove_wireplumber():
+    for path in (WP_CONF, WP_SCRIPT):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 def save(state, conf=True):
@@ -336,11 +425,20 @@ def set_default_sink(name):
          json.dumps({"name": name}), "Spa:String:JSON"])
 
 
-def move_stream(target):
-    """Point the EQ's output at another device right away (the config covers later starts)."""
-    stream = find_node_id(STREAM)
-    if stream is not None:
-        run(["pw-metadata", str(stream), "target.object", target])
+def is_smart(objs=None):
+    """True if the running EQ is a smart filter (C1); older setups pinned its output to one device."""
+    for _, props in nodes(pw_dump() if objs is None else objs):
+        if props.get("node.name") == SINK:
+            return props.get("filter.smart") in (True, "true")
+    return False
+
+
+def real_output(objs, old_target=None):
+    """A real device to make the default when the default is still the EQ itself (setups before C1):
+    the device the user picked, else the one in use, else any."""
+    sinks = [name for name, _ in list_sinks(objs)]
+    picks = [default_sink(objs, "default.configured.audio.sink"), old_target, default_sink(objs)] + sinks
+    return next((name for name in picks if name in sinks), None)
 
 
 def restart_pipewire():
@@ -606,6 +704,8 @@ class Window(Gtk.Window):
         self.live_pending = False
         self.save_source = None
         self.updating = False
+        self.shown_outputs = None
+        self.old_target = old_target()
 
         header = Gtk.HeaderBar(show_close_button=True, title="pipequi", subtitle="Native PipeWire equalizer")
         self.set_titlebar(header)
@@ -688,11 +788,7 @@ class Window(Gtk.Window):
         grid2.attach(Gtk.Label(label="Output", xalign=0), 0, 2, 1, 1)
         self.output = Gtk.ComboBoxText(hexpand=True)
         self.output.connect("changed", self.on_output)
-        grid2.attach(self.output, 1, 2, 1, 1)
-        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        refresh.set_tooltip_text("Refresh the list of outputs")
-        refresh.connect("clicked", lambda *_: self.fill_outputs())
-        grid2.attach(refresh, 2, 2, 1, 1)
+        grid2.attach(self.output, 1, 2, 2, 1)
 
         grid2.attach(Gtk.Label(label="Profile", xalign=0), 0, 3, 1, 1)
         row = Gtk.Box(spacing=6)
@@ -713,6 +809,8 @@ class Window(Gtk.Window):
 
         self.connect("delete-event", self.on_close)
         self.fill_outputs()
+        self.outputs_source = GLib.timeout_add_seconds(2, self.fill_outputs)
+        self.connect("destroy", lambda *_: GLib.source_remove(self.outputs_source))
         self.fill_profiles()
         self.select(None)
         self.update_clip()
@@ -727,21 +825,37 @@ class Window(Gtk.Window):
 
     # PipeWire link
     def check_node(self):
-        self.node_id = find_node_id()
-        self.remove_item.set_sensitive(self.node_id is not None or os.path.exists(CONF))
+        objs = pw_dump()
+        self.node_id = find_node_id(objs=objs)
+        self.remove_item.set_sensitive(self.node_id is not None or
+                                       any(os.path.exists(p) for p in (CONF, WP_CONF, WP_SCRIPT)))
         if self.node_id is None:
-            self.show_bar("pipequi isn't set up yet. Set up adds the equalizer to PipeWire as a new output and makes it "
-                          "your default. Sound stops for a second; Bluetooth headphones reconnect by themselves.")
+            self.show_bar("pipequi isn't set up yet. Set up puts the equalizer in front of your output device. "
+                          "Sound stops for a second; Bluetooth headphones reconnect by themselves.")
+            return
+        push_params(self.node_id, self.state)
+        if not is_smart(objs) or not wireplumber_installed():
+            self.show_bar("pipequi's PipeWire setup is from an older version. Update it so the equalizer follows "
+                          "your output device and moves to Bluetooth headphones when they connect. "
+                          "Sound stops for a second.", label="Update")
         else:
             self.bar.hide()
-            push_params(self.node_id, self.state)
 
-    def show_bar(self, text, kind=Gtk.MessageType.INFO, button=True, busy=False):
+    def show_bar(self, text, kind=Gtk.MessageType.INFO, button=True, busy=False, label="Set up"):
         self.bar.set_message_type(kind)
         self.bar_label.set_text(text)
         self.bar.show_all()
+        self.setup_button.set_label(label)
         self.setup_button.set_visible(button)
         self.setup_button.set_sensitive(not busy)
+
+    def leave_eq_default(self):
+        """Older setups made the EQ itself the default output; a smart filter needs a real device there (C4)."""
+        objs = pw_dump()
+        if default_sink(objs, "default.configured.audio.sink") in (None, SINK):
+            name = real_output(objs, self.old_target)
+            if name:
+                set_default_sink(name)
 
     def restart_then(self, done):
         """Restart PipeWire off the UI thread, bring Bluetooth audio back, then call done(ok)."""
@@ -760,12 +874,9 @@ class Window(Gtk.Window):
         threading.Thread(target=work, daemon=True).start()
 
     def on_setup(self):
-        objs = pw_dump()
-        if not self.state.get("target"):
-            sinks = [name for name, _ in list_sinks(objs)]
-            picks = [default_sink(objs, "default.configured.audio.sink"), default_sink(objs)] + sinks
-            self.state["target"] = next((name for name in picks if name in sinks), None)
+        self.leave_eq_default()
         save(self.state)
+        install_wireplumber()
         self.show_bar("Setting up… sound will stop for a second.", busy=True)
         self.restart_then(self.after_setup)
 
@@ -779,7 +890,7 @@ class Window(Gtk.Window):
             self.show_bar("PipeWire restarted but the equalizer didn't load. Check `journalctl --user -u pipewire`.",
                           Gtk.MessageType.ERROR)
             return False
-        set_default_sink(SINK)
+        self.leave_eq_default()
         self.fill_outputs()
         return False
 
@@ -800,13 +911,13 @@ class Window(Gtk.Window):
             os.remove(CONF)
         except FileNotFoundError:
             pass
+        remove_wireplumber()
+        self.leave_eq_default()
         self.node_id = None
         self.show_bar("Removing… sound will stop for a second.", button=False)
         self.restart_then(self.after_remove)
 
     def after_remove(self, ok):
-        if self.state.get("target"):
-            set_default_sink(self.state["target"])
         self.check_node()
         if not ok:
             self.show_bar("The equalizer is removed and will be gone after you log out and back in.",
@@ -958,7 +1069,7 @@ class Window(Gtk.Window):
         self.changed()
 
     def on_reset(self, *_):
-        keep = {k: self.state.get(k) for k in ("target", "bypass", "profile")}
+        keep = {k: self.state.get(k) for k in ("bypass", "profile")}
         self.state = default_state()
         self.state.update(keep)
         self.updating = True
@@ -968,27 +1079,29 @@ class Window(Gtk.Window):
         self.changed()
 
     def fill_outputs(self):
+        """Show the outputs there are now, with the one playing selected (C3). Called every 2 s, so it
+        leaves the list alone when nothing changed or while it is open."""
+        if self.output.props.popup_shown:
+            return True
+        objs = pw_dump()
+        shown = (list_sinks(objs), default_sink(objs))
+        if shown == self.shown_outputs:
+            return True
+        self.shown_outputs = shown
+        sinks, current = shown
         self.updating = True
         self.output.remove_all()
-        sinks = list_sinks()
-        target = self.state.get("target")
-        if target and target not in [n for n, _ in sinks]:
-            sinks.append((target, f"{target} (not connected)"))
         for name, desc in sinks:
             self.output.append(name, desc)
-        if target:
-            self.output.set_active_id(target)
+        self.output.set_active_id(current if current in [n for n, _ in sinks] else None)
         self.updating = False
+        return True
 
     def on_output(self, combo):
-        if self.updating:
+        name = combo.get_active_id()
+        if self.updating or not name:
             return
-        target = combo.get_active_id()
-        if not target or target == self.state.get("target"):
-            return
-        self.state["target"] = target
-        move_stream(target)
-        self.changed(save_only=True)
+        set_default_sink(name)
 
     # profiles
     def profile_dirty(self):
