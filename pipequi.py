@@ -11,6 +11,11 @@ Adding a band or changing its type would normally mean rebuilding the filter
 fixed pool of peaking, low-shelf and high-shelf slots chained together; unused
 slots sit at 0 dB, which passes sound through unchanged. Bands are mapped onto
 slots of their type each time something changes.
+
+The filter is a WirePlumber "smart filter": it sits in front of whatever the
+default output is, so changing the output is just changing the default. A small
+WirePlumber script makes a Bluetooth output the default when it connects; when
+it goes away WirePlumber falls back to the previous default by itself.
 """
 import json
 import math
@@ -33,6 +38,11 @@ CONF_DIR = os.path.join(GLib.get_user_config_dir(), "pipewire", "pipewire.conf.d
 CONF = os.path.join(CONF_DIR, "pipequi.conf")
 STATE_DIR = os.path.join(GLib.get_user_config_dir(), APP)
 STATE = os.path.join(STATE_DIR, "state.json")
+PROFILES_DIR = os.path.join(STATE_DIR, "profiles")
+WP_DIR = os.path.join(GLib.get_user_config_dir(), "wireplumber")
+WP_CONF = os.path.join(WP_DIR, "wireplumber.conf.d", "pipequi.conf")
+WP_SCRIPT = os.path.join(GLib.get_user_data_dir(), "wireplumber", "scripts", "pipequi-bluetooth.lua")
+NEW_PROFILE = "/new"  # dropdown id of "New profile…"; can't clash, profile names have no "/"
 
 SINK = "effect_input.pipequi"
 STREAM = "effect_output.pipequi"
@@ -107,7 +117,7 @@ def default_state():
     return {
         "preamp": 0.0,
         "bypass": False,
-        "target": None,
+        "profile": None,  # name of the profile the curve came from, or None
         "bands": [{"type": t, "freq": f, "q": q, "gain": 0.0} for t, f, q in DEFAULT_BANDS],
     }
 
@@ -118,10 +128,89 @@ def load_state():
         with open(STATE) as f:
             saved = json.load(f)
         state.update({k: saved[k] for k in state if k in saved})
-        state["bands"] = [b for b in state["bands"] if b.get("type") in TYPES][:sum(POOL.values())]
-    except (OSError, ValueError, TypeError):
+        state["bands"] = clean_bands(state["bands"])
+        if not isinstance(state["profile"], str):
+            state["profile"] = None
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
     return state
+
+
+def old_target():
+    """The output device setups before C1 pinned the EQ to, if state.json still has it."""
+    try:
+        with open(STATE) as f:
+            target = json.load(f).get("target")
+        return target if isinstance(target, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def clean_bands(bands):
+    """Bands that fit the filter: known types, numbers in range, no more of a type than it has slots."""
+    out, used = [], {t: 0 for t in TYPES}
+    for b in bands if isinstance(bands, list) else []:
+        try:
+            t = b["type"]
+            if t not in TYPES or used[t] >= POOL[t]:
+                continue
+            band = {"type": t,
+                    "freq": min(max(float(b["freq"]), FMIN), FMAX),
+                    "q": min(max(float(b["q"]), QMIN), QMAX),
+                    "gain": min(max(float(b["gain"]), -GMAX), GMAX)}
+        except (KeyError, TypeError, ValueError):
+            continue
+        used[t] += 1
+        out.append(band)
+    return out
+
+
+# --- profiles: saved curves, one JSON file each; applying one only changes the one filter's values ---
+
+def profile_of(state):
+    """The part of the state a profile holds (a copy, so later edits don't change it)."""
+    return {"preamp": state["preamp"], "bands": [dict(b) for b in state["bands"]]}
+
+
+def profile_path(name):
+    return os.path.join(PROFILES_DIR, name + ".json")
+
+
+def profile_name(text):
+    """The name to save under, or None if it can't be a file name."""
+    name = text.strip()
+    if not name or "/" in name or "\0" in name or name.startswith(".") or len(name) > 100:
+        return None
+    return name
+
+
+def list_profiles():
+    try:
+        files = os.listdir(PROFILES_DIR)
+    except OSError:
+        return []
+    return sorted((f[:-5] for f in files if f.endswith(".json") and not f.startswith(".")), key=str.casefold)
+
+
+def load_profile(name):
+    try:
+        with open(profile_path(name)) as f:
+            data = json.load(f)
+        return {"preamp": min(max(float(data.get("preamp", 0.0)), PRE_MIN), PRE_MAX),
+                "bands": clean_bands(data.get("bands"))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def save_profile(name, state):
+    write_atomic(profile_path(name), json.dumps(profile_of(state), indent=2) + "\n")
+
+
+def delete_profile(name):
+    try:
+        os.remove(profile_path(name))
+    except FileNotFoundError:
+        pass
 
 
 def slot_values(state):
@@ -162,7 +251,6 @@ def render_conf(state):
         nodes.append(f'          {{ type = builtin name = {name:<6} label = {node_label(name):<12} '
                      f'control = {{ "Freq" = {f:.1f} "Q" = {q:.3f} "Gain" = {g:.2f} }} }}')
     links = [f'          {{ output = "{a}:Out" input = "{b}:In" }}' for a, b in zip(names, names[1:])]
-    target = f'\n        target.object = "{state["target"]}"' if state.get("target") else ""
     return f"""# Written by pipequi; edit with the pipequi window, not by hand.
 context.modules = [
   {{ name = libpipewire-module-filter-chain
@@ -180,12 +268,14 @@ context.modules = [
       audio.channels = 2
       audio.position = [ FL FR ]
       capture.props = {{
-        node.name   = "{SINK}"
-        media.class = Audio/Sink
+        node.name         = "{SINK}"
+        media.class       = Audio/Sink
+        filter.smart      = true
+        filter.smart.name = "{APP}"
       }}
       playback.props = {{
         node.name    = "{STREAM}"
-        node.passive = true{target}
+        node.passive = true
       }}
     }}
   }}
@@ -199,6 +289,77 @@ def write_atomic(path, text):
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+WP_CONF_TEXT = """# Written by pipequi; removed by "Remove from PipeWire".
+wireplumber.components = [
+  {
+    name = pipequi-bluetooth.lua, type = script/lua
+    provides = custom.pipequi-bluetooth
+    requires = [ support.standard-event-source, metadata.default ]
+  }
+]
+wireplumber.profiles = {
+  main = {
+    custom.pipequi-bluetooth = required
+  }
+}
+"""
+
+WP_SCRIPT_TEXT = """-- Written by pipequi; removed by "Remove from PipeWire".
+-- A Bluetooth output that connects becomes the default output, so the equalizer
+-- (a smart filter in front of the default) plays into it. When it disconnects,
+-- WirePlumber goes back to the previous default by itself.
+cutils = require ("common-utils")
+log = Log.open_topic ("s-pipequi")
+
+SimpleEventHook {
+  name = "pipequi/bluetooth-becomes-default",
+  interests = {
+    EventInterest {
+      Constraint { "event.type", "=", "node-added" },
+      Constraint { "media.class", "=", "Audio/Sink", type = "pw-global" },
+      Constraint { "node.name", "#", "bluez_output.*", type = "pw" },
+    },
+  },
+  execute = function (event)
+    local name = event:get_subject ().properties ["node.name"]
+    local metadata = cutils.get_default_metadata_object ()
+    if name == nil or metadata == nil then
+      return
+    end
+    log:info ("making " .. name .. " the default output")
+    metadata:set (0, "default.configured.audio.sink", "Spa:String:JSON",
+        Json.Object { ["name"] = name }:to_string ())
+  end
+}:register ()
+"""
+
+
+def install_wireplumber():
+    # The config marks the script "required" (WirePlumber skips "optional" ones), so WirePlumber won't start
+    # if the config is there without the script: write the script first, and remove the config first.
+    write_atomic(WP_SCRIPT, WP_SCRIPT_TEXT)
+    write_atomic(WP_CONF, WP_CONF_TEXT)
+
+
+def wireplumber_installed():
+    for path, text in ((WP_CONF, WP_CONF_TEXT), (WP_SCRIPT, WP_SCRIPT_TEXT)):
+        try:
+            with open(path) as f:
+                if f.read() != text:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def remove_wireplumber():
+    for path in (WP_CONF, WP_SCRIPT):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
 
 def save(state, conf=True):
@@ -264,11 +425,20 @@ def set_default_sink(name):
          json.dumps({"name": name}), "Spa:String:JSON"])
 
 
-def move_stream(target):
-    """Point the EQ's output at another device right away (the config covers later starts)."""
-    stream = find_node_id(STREAM)
-    if stream is not None:
-        run(["pw-metadata", str(stream), "target.object", target])
+def is_smart(objs=None):
+    """True if the running EQ is a smart filter (C1); older setups pinned its output to one device."""
+    for _, props in nodes(pw_dump() if objs is None else objs):
+        if props.get("node.name") == SINK:
+            return props.get("filter.smart") in (True, "true")
+    return False
+
+
+def real_output(objs, old_target=None):
+    """A real device to make the default when the default is still the EQ itself (setups before C1):
+    the device the user picked, else the one in use, else any."""
+    sinks = [name for name, _ in list_sinks(objs)]
+    picks = [default_sink(objs, "default.configured.audio.sink"), old_target, default_sink(objs)] + sinks
+    return next((name for name in picks if name in sinks), None)
 
 
 def restart_pipewire():
@@ -524,11 +694,18 @@ class Window(Gtk.Window):
         self.set_default_size(820, 470)
         self.set_icon_name("multimedia-volume-control")
         self.state = load_state()
+        self.saved_profile = self.state["profile"] and load_profile(self.state["profile"])
+        if not self.saved_profile:
+            self.state["profile"] = None
+            self.saved_profile = profile_of(default_state())
+        self.shown_dirty = None
         self.selected = None
         self.node_id = None
         self.live_pending = False
         self.save_source = None
         self.updating = False
+        self.shown_outputs = None
+        self.old_target = old_target()
 
         header = Gtk.HeaderBar(show_close_button=True, title="pipequi", subtitle="Native PipeWire equalizer")
         self.set_titlebar(header)
@@ -611,14 +788,30 @@ class Window(Gtk.Window):
         grid2.attach(Gtk.Label(label="Output", xalign=0), 0, 2, 1, 1)
         self.output = Gtk.ComboBoxText(hexpand=True)
         self.output.connect("changed", self.on_output)
-        grid2.attach(self.output, 1, 2, 1, 1)
-        refresh = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        refresh.set_tooltip_text("Refresh the list of outputs")
-        refresh.connect("clicked", lambda *_: self.fill_outputs())
-        grid2.attach(refresh, 2, 2, 1, 1)
+        grid2.attach(self.output, 1, 2, 2, 1)
+
+        grid2.attach(Gtk.Label(label="Profile", xalign=0), 0, 3, 1, 1)
+        row = Gtk.Box(spacing=6)
+        self.profile = Gtk.ComboBoxText(hexpand=True, tooltip_text="Saved curves (bands and preamp). "
+                                                                   "\u2022 means there are unsaved changes.")
+        self.profile.connect("changed", self.on_profile)
+        row.pack_start(self.profile, True, True, 0)
+        self.save_profile_btn = Gtk.Button(label="Save", tooltip_text="Save the curve into this profile")
+        self.save_profile_btn.connect("clicked", self.on_save_profile)
+        row.pack_start(self.save_profile_btn, False, False, 0)
+        save_as = Gtk.Button(label="Save as\u2026", tooltip_text="Save the curve as a new profile")
+        save_as.connect("clicked", lambda *_: self.save_as())
+        row.pack_start(save_as, False, False, 0)
+        self.delete_profile_btn = Gtk.Button(label="Delete", tooltip_text="Delete this profile (the curve stays)")
+        self.delete_profile_btn.connect("clicked", self.on_delete_profile)
+        row.pack_start(self.delete_profile_btn, False, False, 0)
+        grid2.attach(row, 1, 3, 2, 1)
 
         self.connect("delete-event", self.on_close)
         self.fill_outputs()
+        self.outputs_source = GLib.timeout_add_seconds(2, self.fill_outputs)
+        self.connect("destroy", lambda *_: GLib.source_remove(self.outputs_source))
+        self.fill_profiles()
         self.select(None)
         self.update_clip()
         self.check_node()
@@ -632,21 +825,37 @@ class Window(Gtk.Window):
 
     # PipeWire link
     def check_node(self):
-        self.node_id = find_node_id()
-        self.remove_item.set_sensitive(self.node_id is not None or os.path.exists(CONF))
+        objs = pw_dump()
+        self.node_id = find_node_id(objs=objs)
+        self.remove_item.set_sensitive(self.node_id is not None or
+                                       any(os.path.exists(p) for p in (CONF, WP_CONF, WP_SCRIPT)))
         if self.node_id is None:
-            self.show_bar("pipequi isn't set up yet. Set up adds the equalizer to PipeWire as a new output and makes it "
-                          "your default. Sound stops for a second; Bluetooth headphones reconnect by themselves.")
+            self.show_bar("pipequi isn't set up yet. Set up puts the equalizer in front of your output device. "
+                          "Sound stops for a second; Bluetooth headphones reconnect by themselves.")
+            return
+        push_params(self.node_id, self.state)
+        if not is_smart(objs) or not wireplumber_installed():
+            self.show_bar("pipequi's PipeWire setup is from an older version. Update it so the equalizer follows "
+                          "your output device and moves to Bluetooth headphones when they connect. "
+                          "Sound stops for a second.", label="Update")
         else:
             self.bar.hide()
-            push_params(self.node_id, self.state)
 
-    def show_bar(self, text, kind=Gtk.MessageType.INFO, button=True, busy=False):
+    def show_bar(self, text, kind=Gtk.MessageType.INFO, button=True, busy=False, label="Set up"):
         self.bar.set_message_type(kind)
         self.bar_label.set_text(text)
         self.bar.show_all()
+        self.setup_button.set_label(label)
         self.setup_button.set_visible(button)
         self.setup_button.set_sensitive(not busy)
+
+    def leave_eq_default(self):
+        """Older setups made the EQ itself the default output; a smart filter needs a real device there (C4)."""
+        objs = pw_dump()
+        if default_sink(objs, "default.configured.audio.sink") in (None, SINK):
+            name = real_output(objs, self.old_target)
+            if name:
+                set_default_sink(name)
 
     def restart_then(self, done):
         """Restart PipeWire off the UI thread, bring Bluetooth audio back, then call done(ok)."""
@@ -665,12 +874,9 @@ class Window(Gtk.Window):
         threading.Thread(target=work, daemon=True).start()
 
     def on_setup(self):
-        objs = pw_dump()
-        if not self.state.get("target"):
-            sinks = [name for name, _ in list_sinks(objs)]
-            picks = [default_sink(objs, "default.configured.audio.sink"), default_sink(objs)] + sinks
-            self.state["target"] = next((name for name in picks if name in sinks), None)
+        self.leave_eq_default()
         save(self.state)
+        install_wireplumber()
         self.show_bar("Setting up… sound will stop for a second.", busy=True)
         self.restart_then(self.after_setup)
 
@@ -684,7 +890,7 @@ class Window(Gtk.Window):
             self.show_bar("PipeWire restarted but the equalizer didn't load. Check `journalctl --user -u pipewire`.",
                           Gtk.MessageType.ERROR)
             return False
-        set_default_sink(SINK)
+        self.leave_eq_default()
         self.fill_outputs()
         return False
 
@@ -705,13 +911,13 @@ class Window(Gtk.Window):
             os.remove(CONF)
         except FileNotFoundError:
             pass
+        remove_wireplumber()
+        self.leave_eq_default()
         self.node_id = None
         self.show_bar("Removing… sound will stop for a second.", button=False)
         self.restart_then(self.after_remove)
 
     def after_remove(self, ok):
-        if self.state.get("target"):
-            set_default_sink(self.state["target"])
         self.check_node()
         if not ok:
             self.show_bar("The equalizer is removed and will be gone after you log out and back in.",
@@ -724,6 +930,8 @@ class Window(Gtk.Window):
             self.graph.queue_draw()
             self.sync_band_widgets()
             self.update_clip()
+            if self.profile_dirty() != self.shown_dirty:
+                self.fill_profiles()
             if not self.live_pending:
                 self.live_pending = True
                 GLib.timeout_add(30, self.flush_live)
@@ -861,7 +1069,7 @@ class Window(Gtk.Window):
         self.changed()
 
     def on_reset(self, *_):
-        keep = {k: self.state.get(k) for k in ("target", "bypass")}
+        keep = {k: self.state.get(k) for k in ("bypass", "profile")}
         self.state = default_state()
         self.state.update(keep)
         self.updating = True
@@ -871,27 +1079,180 @@ class Window(Gtk.Window):
         self.changed()
 
     def fill_outputs(self):
+        """Show the outputs there are now, with the one playing selected (C3). Called every 2 s, so it
+        leaves the list alone when nothing changed or while it is open."""
+        if self.output.props.popup_shown:
+            return True
+        objs = pw_dump()
+        shown = (list_sinks(objs), default_sink(objs))
+        if shown == self.shown_outputs:
+            return True
+        self.shown_outputs = shown
+        sinks, current = shown
         self.updating = True
         self.output.remove_all()
-        sinks = list_sinks()
-        target = self.state.get("target")
-        if target and target not in [n for n, _ in sinks]:
-            sinks.append((target, f"{target} (not connected)"))
         for name, desc in sinks:
             self.output.append(name, desc)
-        if target:
-            self.output.set_active_id(target)
+        self.output.set_active_id(current if current in [n for n, _ in sinks] else None)
         self.updating = False
+        return True
 
     def on_output(self, combo):
+        name = combo.get_active_id()
+        if self.updating or not name:
+            return
+        set_default_sink(name)
+
+    # profiles
+    def profile_dirty(self):
+        """True if the curve differs from the active profile's file (or, with none, from flat)."""
+        return profile_of(self.state) != self.saved_profile
+
+    def fill_profiles(self):
+        self.updating = True
+        self.profile.remove_all()
+        active = self.state["profile"]
+        dirty = self.shown_dirty = self.profile_dirty()
+        for name in list_profiles():
+            self.profile.append(name, f"{name} \u2022" if name == active and dirty else name)
+        self.profile.append(NEW_PROFILE, "New profile\u2026")
+        if active:
+            self.profile.set_active_id(active)
+        self.updating = False
+        self.save_profile_btn.set_sensitive(dirty or not active)
+        self.delete_profile_btn.set_sensitive(bool(active))
+
+    def on_profile(self, combo):
         if self.updating:
             return
-        target = combo.get_active_id()
-        if not target or target == self.state.get("target"):
+        name = combo.get_active_id()
+        if not name or name == self.state["profile"]:
             return
-        self.state["target"] = target
-        move_stream(target)
+        if name == NEW_PROFILE:
+            self.new_profile()
+            return
+        if not self.keep_or_discard():
+            self.fill_profiles()  # cancelled: show the active profile again
+            return
+        data = load_profile(name)
+        if data is None:
+            self.flash(f"Couldn't read the profile \u201c{name}\u201d.")
+            self.fill_profiles()
+            return
+        self.apply_curve(data)
+        self.state["profile"] = name
+        self.saved_profile = data
+        self.fill_profiles()
+
+    def new_profile(self):
+        """A fresh profile with the flat default curve, after asking for its name."""
+        name = self.keep_or_discard() and self.ask_new_name("")
+        if not name:
+            self.fill_profiles()  # cancelled: show the active profile again
+            return
+        self.apply_curve(profile_of(default_state()))
+        self.store_profile(name)
+
+    def apply_curve(self, data):
+        self.state.update(preamp=data["preamp"], bands=[dict(b) for b in data["bands"]])
+        self.updating = True
+        self.preamp.set_value(data["preamp"])
+        self.updating = False
+        self.select(None)
+        self.changed()
+
+    def keep_or_discard(self):
+        """Before the curve is replaced: offer to save unsaved changes. False if the user cancels."""
+        if not self.profile_dirty():
+            return True
+        active = self.state["profile"]
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   text=f"Save changes to \u201c{active}\u201d?" if active
+                                   else "Save the current curve as a profile?")
+        dialog.format_secondary_text("If you don't, they are lost.")
+        dialog.add_buttons("Discard", Gtk.ResponseType.REJECT, "Cancel", Gtk.ResponseType.CANCEL,
+                           "Save", Gtk.ResponseType.ACCEPT)
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT)
+        answer = dialog.run()
+        dialog.destroy()
+        if answer == Gtk.ResponseType.REJECT:
+            return True
+        if answer != Gtk.ResponseType.ACCEPT:
+            return False
+        return self.store_profile(active) if active else self.save_as()
+
+    def store_profile(self, name):
+        try:
+            save_profile(name, self.state)
+        except OSError as e:
+            self.flash(f"Couldn't save the profile: {e.strerror}")
+            return False
+        self.state["profile"] = name
+        self.saved_profile = profile_of(self.state)
+        self.changed(save_only=True)  # remember the active profile in state.json
+        self.fill_profiles()
+        return True
+
+    def on_save_profile(self, *_):
+        if self.state["profile"]:
+            self.store_profile(self.state["profile"])
+        else:
+            self.save_as()
+
+    def save_as(self):
+        """Ask for a name and save the curve under it. False if cancelled or it failed."""
+        name = self.ask_new_name(self.state["profile"] or "")
+        return self.store_profile(name) if name else False
+
+    def ask_new_name(self, text):
+        """A name to save under, confirmed if it replaces another profile. None if cancelled."""
+        while True:
+            text = self.ask_name(text)
+            if text is None:
+                return False
+            name = profile_name(text)
+            if name is None:
+                self.flash("Pick a name that doesn't start with a dot or contain \u201c/\u201d.")
+                continue
+            if name != self.state["profile"] and name in list_profiles() and not self.ask_yes(
+                    f"Replace the profile \u201c{name}\u201d?", "Its saved curve is overwritten."):
+                continue
+            return name
+
+    def ask_name(self, text):
+        dialog = Gtk.Dialog(title="Save profile", transient_for=self, modal=True)
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        entry = Gtk.Entry(text=text, activates_default=True, placeholder_text="Profile name")
+        box = dialog.get_content_area()
+        box.set_spacing(6)
+        box.set_border_width(10)
+        box.add(Gtk.Label(label="Profile name:", xalign=0))
+        box.add(entry)
+        dialog.show_all()
+        answer = dialog.run()
+        text = entry.get_text()
+        dialog.destroy()
+        return text if answer == Gtk.ResponseType.OK else None
+
+    def ask_yes(self, text, detail):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL, text=text)
+        dialog.format_secondary_text(detail)
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    def on_delete_profile(self, *_):
+        name = self.state["profile"]
+        if not name or not self.ask_yes(f"Delete the profile \u201c{name}\u201d?",
+                                        "The curve stays as it is now, just not saved under that name."):
+            return
+        delete_profile(name)
+        self.state["profile"] = None
+        self.saved_profile = profile_of(default_state())
         self.changed(save_only=True)
+        self.fill_profiles()
 
     def flash(self, text):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
